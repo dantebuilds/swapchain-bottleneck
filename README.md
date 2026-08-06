@@ -37,7 +37,7 @@ It is telling what the most recent WDDM revision prioritizes: WDDM 3.2 introduce
 
 These changes improved *how* frames flow through the system — not the structural question of *who gets access* to the presentation layer and *how that access is coordinated*. The fundamental architecture still assumes one primary application presenting frames through one swapchain via DXGI. There is no officially supported, isolated channel for secondary consumers like overlays and monitoring tools to safely draw on screen alongside a game.
 
-This is the gap. The water moves faster through the pipe, but the pipe was never redesigned for multiple users — and there is no gate preventing uninvited users from forcing their way in.
+This is where the gap lies. The water moves faster through the pipe, but the pipe was never redesigned for multiple users — and there is no gate preventing uninvited users from forcing their way in.
 
 ---
 
@@ -155,7 +155,7 @@ I don't have the technical depth to verify this at the kernel level. What I do h
 
 Several technical mechanisms are relevant to understanding why this pattern persists:
 
-**The absence of an official overlay API:** This is the root of the problem. Windows provides no supported, isolated channel for third-party applications to draw frame-synchronized content on top of a game. The paths that do exist — topmost composited windows, DirectComposition — lack access to the game's presentation timing and fail over exclusive fullscreen, which is precisely why no major overlay uses them as its primary mechanism. Until an official "front door" exists, DLL injection will remain the standard approach — and the conflicts that come with it will continue.
+**The absence of an official overlay API:** This appears to be the structural root of the problem. Windows provides no supported, isolated channel for third-party applications to draw frame-synchronized content on top of a game. The paths that do exist — topmost composited windows, DirectComposition — lack access to the game's presentation timing and fail over exclusive fullscreen, which is precisely why no major overlay uses them as its primary mechanism. Until an official "front door" exists, DLL injection will remain the standard approach — and the conflicts that come with it will continue.
 
 **API Hooking and DLL Injection:** Without an official API, overlays intercept DirectX/DXGI function calls by injecting code into the game's process memory. Multiple injectors operating in the same memory space, modifying the same function calls, without awareness of each other — the resulting conflicts appear to be not bugs in individual overlays but an inherent consequence of the only method available.
 
@@ -172,6 +172,8 @@ This workaround is revealing: it resolves the compositing failures by removing t
 ---
 
 ## Possible Directions
+
+The analysis above identifies a structural pattern. This section does not prescribe a solution — it maps the directions that become conceivable once the bottleneck is identified, along with the obstacles each direction must overcome.
 
 The following are architectural concepts — not implementation blueprints. They describe directions that might address the structural problem, proposed by someone who identified the pattern from the user side rather than the engineering side.
 
@@ -203,6 +205,8 @@ flowchart TD
 
 This approach has practical limitations: current MPO implementations typically expose 2–4 hardware planes (dxdiag reports "MPO MaxPlanes: 4" on typical NVIDIA hardware and 3 on common Intel iGPUs), behavior varies across GPU vendors and driver versions, and MPO can silently fall back to a single plane depending on configuration — 10-bit output, certain scaling features, and multi-monitor setups are known to disable it entirely. The existing overlay ecosystem would also need to adopt the new API. A robust implementation would likely require industry-wide standardization of both the API and the MPO behavior — and could not depend on hardware planes alone, falling back to coordinated GPU composition where planes are unavailable.
 
+A parallel presentation architecture should not depend exclusively on today's MPO implementations. Both major GPU vendors currently ship user-facing controls to disable MPO because its behavior is unstable — building a new coordination architecture on a hardware feature that the industry actively works around is a significant risk. Any practical design would require a robust fallback path through coordinated GPU composition whenever hardware planes are unavailable or unreliable, rather than treating MPO as a hard dependency.
+
 ### 2. Adaptive Swapchain Controller
 
 An intelligent scheduling layer — functioning as an "air traffic controller" — that dynamically manages swapchain configuration based on application context.
@@ -214,6 +218,12 @@ The concept: rather than every application independently deciding how it accesse
 - **Enforce coordinated access:** Manage which consumers can access the presentation layer and when, replacing the current situation where DLL-injected overlays operate outside the arbiter's control
 - **Tiered profiles:** Legacy applications get a configuration optimized for their expected behavior; modern games get a different profile; heavy workloads like path tracing get maximum resource allocation with aggressive overlay management
 
+What would such a controller actually decide on? The inputs already exist today: which process creates a swapchain and with which parameters (buffer count, flip model, resolution), runtime presentation statistics (frametime variance, missed flips), and — in a world with an official overlay API — the declared intents of registered overlay clients. Its decisions would be equally concrete: grant or deny presentation access, assign a hardware MPO plane or fall back to composited output, and adjust buffer counts and scheduling priority per consumer.
+
+Notably, Windows already makes adaptive presentation decisions — silently. DWM promotes eligible borderless windows to independent flip, and assigns MPO planes at runtime based on hardware capability and content. The controller concept extends this existing pattern in two ways: it makes the decisions explicit, and it makes them enforceable. Today's silent optimizations can be bypassed by injection; a coordination layer with enforcement cannot.
+
+The primary engineering obstacle is latency. The presentation pipeline operates on a microsecond budget; any layer that classifies and arbitrates access in real time introduces overhead by definition. Whether that overhead can be reduced to acceptable levels is an engineering question, not a design flaw — but it is the question that determines whether this concept is practical or theoretical.
+
 This doesn't necessarily require AI in the deep learning sense — it could be an adaptive, context-aware scheduler. The key improvement would be moving from a situation where the coordination layer can be freely bypassed to one where access is managed and enforced.
 
 ### 3. Overlay-Side Coordination Protocol
@@ -224,9 +234,15 @@ This could include timing conventions (waiting a set number of frames after boot
 
 This would not solve the structural problem — DLL injection would remain the method, and rogue overlays that ignore the protocol could still cause conflicts. But it would significantly reduce the collision frequency among the major players that cause most of the issues users experience. A practical improvement while the architectural solution is developed.
 
+The obstacle is not only technical but institutional. Even if Microsoft were to ship an official overlay API tomorrow, adoption would require every major overlay developer — Valve, Discord, Epic, NZXT, Rivatuner — to rewrite their in-house overlay architectures against the new standard. As long as the legacy method (DLL injection) remains functional and the new API is optional, developers face strong incentives to keep using the approach that already works across their installed base. The front door solves the problem only if the back door is eventually closed — which likely requires the OS to enforce the new path by blocking unsanctioned injection into processes that have opted into the coordinated model. Without enforcement, the official API becomes one more option rather than the solution.
+
 ### 4. Combined Approach
 
 The most robust long-term solution likely combines all three concepts: an official parallel swapchain architecture providing the front door, managed by an adaptive controller that coordinates access and enforces isolation, with an interim coordination protocol bridging the gap during the transition period.
+
+### A Cross-Cutting Constraint: Backward Compatibility
+
+Any architectural redesign of the presentation layer would need to coexist with decades of existing software. Millions of applications rely on the current DXGI swapchain model and expect to present frames through the established path. A future architecture therefore cannot simply replace today's model — it would likely need to run alongside it for many years through a compatibility layer, improving coordination for applications that opt in while preserving existing behavior for those that do not. This is not unique to the swapchain problem; it is the defining constraint of every platform-level change in Windows. But it means that even a technically sound solution must clear a second bar: it must improve coordination without breaking anything that already works.
 
 ---
 
@@ -245,6 +261,8 @@ Technologies like DLSS, Frame Generation, and Reflex optimize performance within
 This analysis originates from pattern recognition applied to real-world experience. I am not a kernel developer, driver engineer, or OS architect. I am someone who experienced these problems firsthand, noticed they weren't as unrelated as they appeared, and traced what seems to be their common source.
 
 The swapchain bottleneck hypothesis emerged in April 2026 during analysis of unexplainable frame-halving in Rage 2. It was reinforced in July 2026 when an overlay race condition produced a cascade failure that crashed the system — tracing back to the same presentation layer I had identified months earlier as a likely source of problems. The analysis was subsequently refined through technical peer review, which strengthened the precision of the claims and added context about the existing coordination mechanisms and their limitations. The DMA violation data, state transition analysis, MPO workaround connection, and cross-vendor confirmation were added in v6 based on crash dump forensics and continued investigation. In v7, every external claim was re-verified against primary sources: the crash-dump interpretation was corrected against Microsoft's official bugcheck documentation (Parameter 0x26 is documented as an IOMMU-detected DMA violation — a finding that strengthens the buffer-lifetime interpretation), the GPU-side nature of the ILLEGAL_OPCODE exception was clarified, and version numbers, dates, and hardware capabilities were corrected where the record required it.
+
+Following post-publication review by multiple independent reviewers, the Possible Directions section was expanded: the adaptive controller concept received concrete decision inputs, latency trade-off analysis, and the observation that Windows already makes silent adaptive presentation decisions; the parallel swapchain section was supplemented with risk analysis addressing MPO hardware instability, ecosystem adoption barriers, and backward compatibility constraints.
 
 The proposed directions were conceived as architectural concepts — starting points for those with the technical capability to evaluate and potentially implement them.
 
